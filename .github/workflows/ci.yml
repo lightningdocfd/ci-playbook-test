@@ -22,37 +22,49 @@ jobs:
         run: |
           if [ -n "$TARGET" ]; then base="origin/$TARGET"; else base="$BEFORE"; fi
           ./scripts/changelog.sh check "$base"
-  test:
-    name: ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: rust, os: ubuntu-latest }
-          - { target: swift, os: macos-latest }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - id: gitea
+      - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TARGET: ${{ github.base_ref }}
-          CONTEXT: gitea/${{ matrix.target }}
         run: |
-          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" \
-            --jq '[.[] | select(.context == env.CONTEXT and .creator.login == "lightningdocfd")][0].state')
+          set -euo pipefail
           # Gitea tested the branch alone, so a branch behind its base is tested again
+          behind=0
           if [ -n "$TARGET" ]; then
             behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/$TARGET...$SHA" --jq .behind_by)
-            if [ "$behind" != 0 ]; then state=stale; fi
           fi
-          echo "state=$state" >> "$GITHUB_OUTPUT"
-      - if: steps.gitea.outputs.state != 'success'
+          list='[]'
+          for pair in rust:ubuntu-latest swift:macos-latest; do
+            target=${pair%:*} os=${pair#*:} run=true
+            state=$(CONTEXT="gitea/$target" gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" \
+              --jq '[.[] | select(.context == env.CONTEXT and .creator.login == "lightningdocfd")][0].state')
+            # nothing to run, so do not wait for a Mac
+            if [ "$state" = success ] && [ "$behind" = 0 ]; then os=ubuntu-latest run=false; fi
+            list=$(jq -c --arg t "$target" --arg o "$os" --argjson r "$run" \
+              '. + [{target: $t, os: $o, run: $r}]' <<<"$list")
+          done
+          echo "matrix={\"include\":$list}" >> "$GITHUB_OUTPUT"
+  test:
+    needs: plan
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - if: matrix.run
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: steps.gitea.outputs.state != 'success'
+      - if: matrix.run
         env:
           TARGET_NAME: ${{ matrix.target }}
         run: ./scripts/ci.sh "$TARGET_NAME"
