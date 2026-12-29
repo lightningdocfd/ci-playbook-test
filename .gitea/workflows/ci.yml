@@ -1,0 +1,95 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+jobs:
+  changelog:
+    if: gitea.ref_name != 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          # GitHub's main is the real one: pull requests are merged there
+          git fetch --quiet https://github.com/lightningdocfd/ci-playbook-test.git main
+          ./scripts/changelog.sh check FETCH_HEAD
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          cd /tmp
+          curl -sSfL -o gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tgz" | sha256sum -c -
+          tar xzf gitleaks.tgz gitleaks
+          ./gitleaks git --redact --no-banner --log-opts=HEAD "$GITHUB_WORKSPACE"
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/ci.sh rust
+  swift:
+    runs-on: macos
+    timeout-minutes: 45
+    steps:
+      - env:
+          TOKEN: ${{ gitea.token }}
+          SERVER: ${{ gitea.server_url }}
+          REPO: ${{ gitea.repository }}
+          SHA: ${{ gitea.sha }}
+        run: |
+          rm -rf src
+          trap "rm -rf '$PWD/src'" EXIT # the clone holds the job token
+          git clone --quiet "${SERVER%%://*}://oauth2:$TOKEN@${SERVER#*://}/$REPO.git" src
+          cd src
+          git checkout --quiet "$SHA"
+          ./scripts/ci.sh swift
+  publish:
+    needs: [changelog, secrets, rust, swift]
+    if: gitea.ref_name != 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          TOKEN: ${{ secrets.GH_PUBLISH_TOKEN }}
+          REPO: lightningdocfd/ci-playbook-test
+          SHA: ${{ gitea.sha }}
+          BRANCH: ${{ gitea.ref_name }}
+        run: |
+          set -euo pipefail
+          url="https://x-access-token:$TOKEN@github.com/$REPO.git"
+          tmp="refs/heads/ci-tmp/$SHA"
+          git push "$url" "$SHA:$tmp"
+          trap 'git push "$url" --delete "$tmp"' EXIT
+          for target in rust swift; do
+            curl --fail-with-body -X POST -H "Authorization: Bearer $TOKEN" \
+              "https://api.github.com/repos/$REPO/statuses/$SHA" \
+              -d "{\"state\":\"success\",\"context\":\"gitea/$target\"}"
+          done
+          old=$(git ls-remote "$url" "refs/heads/$BRANCH" | cut -f1)
+          lease=()
+          if [ -n "$old" ] && ! git merge-base --is-ancestor "$old" "$SHA" 2>/dev/null; then
+            # a rebase: replace the branch only if Gitea published its current head
+            seen=$(curl -sSf -H "Authorization: Bearer $TOKEN" \
+              "https://api.github.com/repos/$REPO/commits/$old/statuses")
+            grep -q '"context": *"gitea/' <<<"$seen" || { echo "GitHub has commits Gitea lacks" >&2; exit 1; }
+            lease=("--force-with-lease=refs/heads/$BRANCH:$old")
+          fi
+          git push ${lease[@]+"${lease[@]}"} "$url" "$SHA:refs/heads/$BRANCH"

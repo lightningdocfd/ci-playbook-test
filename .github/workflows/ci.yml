@@ -1,0 +1,58 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  statuses: read
+jobs:
+  changelog:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          TARGET: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$TARGET" ]; then base="origin/$TARGET"; else base="$BEFORE"; fi
+          ./scripts/changelog.sh check "$base"
+  test:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: rust, os: ubuntu-latest }
+          - { target: swift, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - id: gitea
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TARGET: ${{ github.base_ref }}
+          CONTEXT: gitea/${{ matrix.target }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" \
+            --jq '[.[] | select(.context == env.CONTEXT and .creator.login == "lightningdocfd")][0].state')
+          # Gitea tested the branch alone, so a branch behind its base is tested again
+          if [ -n "$TARGET" ]; then
+            behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/$TARGET...$SHA" --jq .behind_by)
+            if [ "$behind" != 0 ]; then state=stale; fi
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+      - if: steps.gitea.outputs.state != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.gitea.outputs.state != 'success'
+        env:
+          TARGET_NAME: ${{ matrix.target }}
+        run: ./scripts/ci.sh "$TARGET_NAME"
